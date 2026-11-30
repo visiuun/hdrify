@@ -18,7 +18,7 @@ class GpuException(message: String) : RuntimeException(message)
  * handed to a video encoder as 10-bit BT.2020 PQ (HDR10); otherwise a plain 8-bit config for off-screen work.
  * Must be used from a single thread.
  */
-class Egl(tenBit: Boolean) {
+class Egl(tenBit: Boolean, lowPriority: Boolean = false) {
     val display: EGLDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
     private val config: EGLConfig
     val context: EGLContext
@@ -31,9 +31,14 @@ class Egl(tenBit: Boolean) {
         config = chooseConfig(tenBit) ?: throw GpuException(
             if (tenBit) "This GPU can't render 10-bit video frames" else "No suitable EGL config",
         )
-        context = EGL14.eglCreateContext(
-            display, config, EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0,
-        )
+        // Background conversions run at low GPU priority (where the driver supports it) so the UI stays smooth.
+        val priority = lowPriority && EGL14.eglQueryString(display, EGL14.EGL_EXTENSIONS).orEmpty().contains("EGL_IMG_context_priority")
+        val ctxAttrs = if (priority) {
+            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_CONTEXT_PRIORITY_LOW_IMG, EGL14.EGL_NONE)
+        } else {
+            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE)
+        }
+        context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, ctxAttrs, 0)
         if (context == EGL14.EGL_NO_CONTEXT) throw GpuException("Couldn't create an OpenGL ES 3 context")
         pbuffer = EGL14.eglCreatePbufferSurface(display, config, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0)
         if (pbuffer == EGL14.EGL_NO_SURFACE) throw GpuException("Couldn't create a pbuffer surface")
@@ -118,6 +123,8 @@ class Egl(tenBit: Boolean) {
 
     companion object {
         private const val EGL_RECORDABLE_ANDROID = 0x3142
+        private const val EGL_CONTEXT_PRIORITY_LEVEL_IMG = 0x3100
+        private const val EGL_CONTEXT_PRIORITY_LOW_IMG = 0x3103
         private const val EGL_GL_COLORSPACE_KHR = 0x309D
         private const val EGL_GL_COLORSPACE_BT2020_PQ_EXT = 0x3340
     }

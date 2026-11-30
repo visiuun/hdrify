@@ -37,7 +37,10 @@ class HdrRenderer(
     val outWidth: Int,
     val outHeight: Int,
     private val temporal: Boolean,
+    /** Tests: force the colour cube on or off; by default it's used when the frame has far more pixels than the cube. */
+    forceLut: Boolean? = null,
 ) {
+    private val useLut = forceLut ?: (outWidth.toLong() * outHeight > 2L * Shaders.LUT_SIZE * Shaders.LUT_SIZE * Shaders.LUT_SIZE)
     val inputTexture: Int
 
     /** The finished frame (PQ, 2:10:10:10). */
@@ -54,7 +57,10 @@ class HdrRenderer(
     private val outFbo: Int
 
     private val downProg = Gl.program(Shaders.vertex, Shaders.downscale(external))
-    private val mainProg = Gl.program(Shaders.vertex, Shaders.main(external))
+    private val mainProg = Gl.program(Shaders.vertex, if (useLut) Shaders.apply(external) else Shaders.direct(external))
+    private val lutProg = Gl.compute(Shaders.lut)
+    private val lutTex: Int
+    private var lutKey: List<Float>? = null
     private val copyProg = Gl.program(Shaders.vertex, Shaders.copy)
     private val firstProg = Gl.compute(Shaders.convPool(first = true))
     private val convProg = Gl.compute(Shaders.convPool(first = false))
@@ -75,6 +81,7 @@ class HdrRenderer(
     private val channels = listOf(16, 32, 64, 128, 128)
 
     private var fea: FloatArray? = null
+    private var frame = 0
     private val hiddenBytes = ByteBuffer.allocateDirect(256 * 64).order(ByteOrder.nativeOrder())
     private val netBytes = ByteBuffer.allocateDirect(Agcm.NET_FLOATS * 4).order(ByteOrder.nativeOrder())
     private fun fill(b: ByteBuffer, a: FloatArray): ByteBuffer { b.clear(); b.asFloatBuffer().put(a); return b }
@@ -136,8 +143,23 @@ class HdrRenderer(
         if (maxBlock < 16384) throw GpuException("GPU uniform blocks are too small ($maxBlock bytes)")
         hiddenUbo = Gl.buffer(GLES30.GL_UNIFORM_BUFFER, 256 * 64)
         netUbo = Gl.buffer(GLES30.GL_UNIFORM_BUFFER, Agcm.NET_FLOATS * 4)
-        GLES30.glUniformBlockBinding(mainProg, GLES30.glGetUniformBlockIndex(mainProg, "Hidden"), 0)
-        GLES30.glUniformBlockBinding(mainProg, GLES30.glGetUniformBlockIndex(mainProg, "Net"), 1)
+        for (p in listOf(lutProg, mainProg)) {
+            val h = GLES30.glGetUniformBlockIndex(p, "Hidden")
+            val n = GLES30.glGetUniformBlockIndex(p, "Net")
+            if (h >= 0) GLES30.glUniformBlockBinding(p, h, 0)
+            if (n >= 0) GLES30.glUniformBlockBinding(p, n, 1)
+        }
+
+        val lt = IntArray(1)
+        GLES20.glGenTextures(1, lt, 0)
+        lutTex = lt[0]
+        GLES20.glBindTexture(GLES30.GL_TEXTURE_3D, lutTex)
+        GLES30.glTexStorage3D(GLES30.GL_TEXTURE_3D, 1, GLES30.GL_RGBA16F, Shaders.LUT_SIZE, Shaders.LUT_SIZE, Shaders.LUT_SIZE)
+        GLES20.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES20.GL_CLAMP_TO_EDGE)
 
         histStep = max(1, ceil(sqrt(outWidth.toDouble() * outHeight / HIST_TARGET_SAMPLES)).toInt())
         Gl.check("renderer setup")
@@ -157,19 +179,56 @@ class HdrRenderer(
      */
     fun render(texMatrix: FloatArray?, look: Look): FrameStats {
         val m = texMatrix ?: IDENTITY
-        // 1. Condition image
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, condFbo)
-        GLES20.glViewport(0, 0, condW, condH)
-        GLES20.glUseProgram(downProg)
-        bindInput(downProg, m)
-        GLES20.glUniform2f(loc(downProg, "uOffset"), 0.25f / condW, 0.25f / condH)
+        // 1 + 2. Scene reading: condition image, then the condition network -> 6 numbers. For video it is
+        // smoothed over time anyway, so every other frame is enough (halves the GPU -> CPU round trips).
+        val previous = fea
+        val f = if (previous != null && temporal && frame++ % CONDITION_EVERY != 0) previous else {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, condFbo)
+            GLES20.glViewport(0, 0, condW, condH)
+            GLES20.glUseProgram(downProg)
+            bindInput(downProg, m)
+            GLES20.glUniform2f(loc(downProg, "uOffset"), 0.25f / condW, 0.25f / condH)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 3)
+            smooth(condition())
+        }
+
+        // 3. Bake network + look into the colour cube (only when the scene reading or the look changed),
+        //    then one lookup per pixel.
+        val key = f.toList() + listOf(look.exposure, look.highlights, look.vibrance, look.peakNits.toFloat())
+        val last = lutKey
+        if (last == null || key.indices.any { kotlin.math.abs(key[it] - last[it]) > LUT_EPSILON }) {
+            if (useLut) buildLut(f, look) else uploadNetwork(f, look, mainProg)
+            lutKey = key
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outFbo)
+        GLES20.glViewport(0, 0, outWidth, outHeight)
+        GLES20.glUseProgram(mainProg)
+        bindInput(mainProg, m)
+        GLES30.glBindBufferBase(GLES30.GL_UNIFORM_BUFFER, 0, hiddenUbo)
+        GLES30.glBindBufferBase(GLES30.GL_UNIFORM_BUFFER, 1, netUbo)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES30.GL_TEXTURE_3D, lutTex)
+        GLES20.glUniform1i(loc(mainProg, "uLut"), 1)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 3)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        Gl.check("render")
 
-        // 2. Condition network -> 6 numbers describing the scene
-        val now = condition()
-        val f = smooth(now)
+        // 4. HDR10+ statistics of what was actually produced
+        return measure()
+    }
 
-        // 3. Per-pixel network + grade
+    private fun buildLut(f: FloatArray, look: Look) {
+        uploadNetwork(f, look, lutProg)
+        GLES31.glBindImageTexture(0, lutTex, 0, true, 0, 0x88B9 /* GL_WRITE_ONLY */, GLES30.GL_RGBA16F)
+        val groups = (Shaders.LUT_SIZE + Shaders.LUT_LOCAL - 1) / Shaders.LUT_LOCAL
+        GLES31.glDispatchCompute(groups, groups, groups)
+        GLES31.glMemoryBarrier(GLES31.GL_TEXTURE_FETCH_BARRIER_BIT or GLES31.GL_SHADER_IMAGE_ACCESS_BARRIER_BIT)
+        Gl.check("colour cube")
+    }
+
+    /** Folds the scene reading into the network weights and sets the look, for [prog]. */
+    private fun uploadNetwork(f: FloatArray, look: Look, prog: Int) {
         val folded = agcm.fold(f)
         GLES20.glBindBuffer(GLES30.GL_UNIFORM_BUFFER, hiddenUbo)
         GLES20.glBufferSubData(GLES30.GL_UNIFORM_BUFFER, 0, folded.hidden.size * 4, fill(hiddenBytes, folded.hidden))
@@ -177,23 +236,13 @@ class HdrRenderer(
         GLES20.glBufferSubData(GLES30.GL_UNIFORM_BUFFER, 0, folded.net.size * 4, fill(netBytes, folded.net))
         GLES30.glBindBufferBase(GLES30.GL_UNIFORM_BUFFER, 0, hiddenUbo)
         GLES30.glBindBufferBase(GLES30.GL_UNIFORM_BUFFER, 1, netUbo)
-
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outFbo)
-        GLES20.glViewport(0, 0, outWidth, outHeight)
-        GLES20.glUseProgram(mainProg)
-        bindInput(mainProg, m)
+        GLES20.glUseProgram(prog)
         val peak = look.peakNits.toFloat()
-        GLES20.glUniform1f(loc(mainProg, "uGain"), 2.0.pow(look.exposure.toDouble()).toFloat())
-        GLES20.glUniform1f(loc(mainProg, "uHighlights"), look.highlights)
-        GLES20.glUniform1f(loc(mainProg, "uVibrance"), look.vibrance)
-        GLES20.glUniform1f(loc(mainProg, "uPeak"), peak)
-        GLES20.glUniform1f(loc(mainProg, "uKnee"), peak * KNEE)
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 3)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-        Gl.check("render")
-
-        // 4. HDR10+ statistics of what was actually produced
-        return measure()
+        GLES20.glUniform1f(loc(prog, "uGain"), 2.0.pow(look.exposure.toDouble()).toFloat())
+        GLES20.glUniform1f(loc(prog, "uHighlights"), look.highlights)
+        GLES20.glUniform1f(loc(prog, "uVibrance"), look.vibrance)
+        GLES20.glUniform1f(loc(prog, "uPeak"), peak)
+        GLES20.glUniform1f(loc(prog, "uKnee"), peak * KNEE)
     }
 
     /** Draws the finished frame onto the current window surface (the encoder input). */
@@ -335,7 +384,7 @@ class HdrRenderer(
         locations.getOrPut((prog.toLong() shl 32) xor name.hashCode().toLong()) { GLES20.glGetUniformLocation(prog, name) }
 
     fun release() {
-        GLES20.glDeleteProgram(downProg); GLES20.glDeleteProgram(mainProg); GLES20.glDeleteProgram(copyProg)
+        GLES20.glDeleteProgram(downProg); GLES20.glDeleteProgram(mainProg); GLES20.glDeleteProgram(lutProg); GLES20.glDeleteTextures(1, intArrayOf(lutTex), 0); GLES20.glDeleteProgram(copyProg)
         GLES20.glDeleteProgram(firstProg); GLES20.glDeleteProgram(convProg); GLES20.glDeleteProgram(statsProg); GLES20.glDeleteProgram(histProg)
         GLES20.glDeleteTextures(3, intArrayOf(inputTexture, condTex, outTex), 0)
         GLES20.glDeleteFramebuffers(2, intArrayOf(condFbo, outFbo), 0)
@@ -343,12 +392,16 @@ class HdrRenderer(
     }
 
     private companion object {
-        const val MAX_COND = 960.0
+        // 4K and 1080p read the scene at the same size; the global statistics barely change and it's 4x cheaper.
+        const val MAX_COND = 480.0
         const val MIN_COND = 48.0
         const val KNEE = 0.7f
         const val SCENE_CUT = 0.03f
+        /** Smaller changes of the smoothed scene reading than this keep the current colour cube. */
+        const val LUT_EPSILON = 5e-4f
+        const val CONDITION_EVERY = 2
         const val SMOOTHING = 0.15f
-        const val HIST_TARGET_SAMPLES = 520_000.0
+        const val HIST_TARGET_SAMPLES = 260_000.0
         const val HIST_BYTES = (4 + Shaders.HIST_BINS) * 4
         val ZEROS: ByteBuffer = ByteBuffer.allocateDirect(HIST_BYTES)
         val IDENTITY = FloatArray(16).also { Matrix.setIdentityM(it, 0) }

@@ -48,7 +48,7 @@ class ImageConverter(
         val small = Bitmap.createScaledBitmap(base, gw, gh, true)
         onProgress(ConvertProgress(0.2f, 0, 0f, null))
 
-        val egl = Egl(tenBit = false)
+        val egl = Egl(tenBit = false, lowPriority = true)
         val packed: IntArray
         val meta: Hdr10PlusFrame
         val gpu: String

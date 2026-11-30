@@ -78,8 +78,8 @@ internal class FrameDecoder(context: Context, uri: Uri, texture: Int, decoderNam
         codec.start()
     }
 
-    fun seek(us: Long) {
-        extractor.seekTo(us, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+    fun seek(us: Long, mode: Int = MediaExtractor.SEEK_TO_PREVIOUS_SYNC) {
+        extractor.seekTo(us, mode)
         try {
             codec.flush()
         } catch (e: IllegalStateException) {

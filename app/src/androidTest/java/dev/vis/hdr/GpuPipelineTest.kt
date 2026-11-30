@@ -26,7 +26,12 @@ class GpuPipelineTest {
     private val testCtx = InstrumentationRegistry.getInstrumentation().context
 
     @Test
-    fun shadersMatchPyTorch() {
+    fun shadersMatchPyTorch() = matchPyTorch(lut = false)
+
+    @Test
+    fun colourCubeMatchesPyTorch() = matchPyTorch(lut = true)
+
+    private fun matchPyTorch(lut: Boolean) {
         val b = ByteBuffer.wrap(testCtx.assets.open("agcm_fixture.bin").readBytes()).order(ByteOrder.LITTLE_ENDIAN)
         val w = b.int
         val h = b.int
@@ -39,7 +44,7 @@ class GpuPipelineTest {
         try {
             Log.i(TAG, "GPU: ${egl.renderer}, BT.2020 PQ surfaces: ${egl.hasPqColorspace}")
             val agcm = ctx.assets.open("agcm.bin").use { Agcm.load(it) }
-            val r = HdrRenderer(agcm, external = false, w, h, w, h, temporal = false)
+            val r = HdrRenderer(agcm, external = false, w, h, w, h, temporal = false, forceLut = lut)
             r.upload(bmp)
             // No grade: exposure 0, no highlight/colour change, peak 10000 nits so the roll-off never engages.
             val stats = r.render(null, Look(0f, 0f, 0f, 10000))
@@ -57,7 +62,7 @@ class GpuPipelineTest {
                     sum += d
                 }
             }
-            Log.i(TAG, "max code error $worst, mean ${sum.toDouble() / (w * h * 3)}; peak code ${stats.maxCode.max()}")
+            Log.i(TAG, "${if (lut) "cube" else "direct"}: max code error $worst, mean ${sum.toDouble() / (w * h * 3)}; peak code ${stats.maxCode.max()}")
             assertTrue("GPU output differs from PyTorch by $worst code values", worst <= 2)
             assertEquals((w * h).toLong(), stats.samples)
             r.release()

@@ -172,9 +172,8 @@ vec3 nitsToPq(vec3 n) {
      * vibrance in ICtCp (hue-preserving, lifts muted colours most) -> smooth roll-off of maxRGB
      * into the target peak, so nothing clips hard.
      */
-    fun main(external: Boolean) = """#version 310 es
-${samplerHeader(external)}
-precision highp float;
+    /** The folded network and the grade, shared by the LUT builder (and nothing per pixel any more). */
+    private const val network = """
 layout(std140) uniform Hidden { mat4 W2[256]; };
 layout(std140) uniform Net { mat4 W1[16]; vec4 B2[16]; mat4 W3[16]; vec4 B3; };
 uniform float uGain;
@@ -182,8 +181,6 @@ uniform float uHighlights;
 uniform float uVibrance;
 uniform float uPeak;
 uniform float uKnee;
-in vec2 vUv;
-out vec4 outColor;
 $pqFunctions
 const vec3 LUMA = vec3(0.2627, 0.6780, 0.0593);
 // BT.2100 ICtCp. GLSL matrices are column-major, so these are written transposed.
@@ -212,8 +209,9 @@ vec3 grade(vec3 pq) {
     return nitsToPq(L);
 }
 
-void main() {
-    vec4 x = vec4(clamp(texture(uTex, vUv).rgb, 0.0, 1.0), 1.0);
+// SDR colour -> HDR10 (PQ) code values: the AGCM per-pixel network, then the look.
+vec3 hdrify(vec3 rgb) {
+    vec4 x = vec4(clamp(rgb, 0.0, 1.0), 1.0);
     vec4 h1[16];
     for (int i = 0; i < 16; i++) h1[i] = max(W1[i] * x, 0.0);
     vec4 o = B3;
@@ -222,7 +220,53 @@ void main() {
         for (int j = 0; j < 16; j++) a += W2[i * 16 + j] * h1[j];
         o += W3[i] * max(a, 0.0);
     }
-    outColor = vec4(grade(clamp(o.rgb, 0.0, 1.0)), 1.0);
+    return grade(clamp(o.rgb, 0.0, 1.0));
+}
+"""
+
+    const val LUT_SIZE = 97
+    const val LUT_LOCAL = 4
+
+    /**
+     * The per-pixel network only depends on a pixel's colour (the scene condition is folded into its weights),
+     * so it is evaluated once per entry of a 65x65x65 colour cube instead of once per pixel: ~275k evaluations
+     * instead of 8.3 million at 4K. Rebuilt whenever the scene condition or the look changes.
+     */
+    const val lut = """#version 310 es
+precision highp float;
+precision highp image3D;
+layout(local_size_x = $LUT_LOCAL, local_size_y = $LUT_LOCAL, local_size_z = $LUT_LOCAL) in;
+layout(rgba16f, binding = 0) writeonly uniform highp image3D uLut;
+$network
+void main() {
+    ivec3 g = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(g, ivec3($LUT_SIZE)))) return;
+    imageStore(uLut, g, vec4(hdrify(vec3(g) / float($LUT_SIZE - 1)), 1.0));
+}
+"""
+
+    /** Small frames (previews, 720p): the network per pixel is cheaper than filling the cube. */
+    fun direct(external: Boolean) = """#version 310 es
+${samplerHeader(external)}
+precision highp float;
+in vec2 vUv;
+out vec4 outColor;
+$network
+void main() { outColor = vec4(hdrify(texture(uTex, vUv).rgb), 1.0); }
+"""
+
+    /** Per pixel: one trilinear lookup in the colour cube. */
+    fun apply(external: Boolean) = """#version 310 es
+${samplerHeader(external)}
+precision highp float;
+precision highp sampler3D;
+uniform highp sampler3D uLut;
+in vec2 vUv;
+out vec4 outColor;
+void main() {
+    vec3 c = clamp(texture(uTex, vUv).rgb, 0.0, 1.0);
+    // Map [0, 1] onto texel centres so 0 and 1 hit the first and last entries exactly.
+    outColor = vec4(texture(uLut, c * ${(LUT_SIZE - 1).toFloat() / LUT_SIZE} + ${0.5f / LUT_SIZE}).rgb, 1.0);
 }
 """
 

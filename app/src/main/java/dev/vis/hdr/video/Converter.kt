@@ -109,7 +109,7 @@ class Converter(
             // GPU first: measure the result on frames from across the video, so the HDR10 metadata states the
             // real brightest pixel (MaxCLL) and brightest frame average (MaxFALL). Players and TVs use these to
             // decide how hard to drive the screen; "unknown" makes some of them hold back.
-            egl = Egl(tenBit = !pipelineTest)
+            egl = Egl(tenBit = !pipelineTest, lowPriority = true)
             renderer = HdrRenderer(agcm, external = true, info.width, info.height, outW, outH, temporal = true)
             val light = measure(renderer, info)
             renderer.resetTemporal()
@@ -301,9 +301,10 @@ class Converter(
                 while (i < n) {
                     if (cancelled) throw CancelledException()
                     val at = info.durationUs * (2 * i + 1) / (2 * n)
-                    decoder.seek(at)
+                    // The nearest keyframe is plenty for measuring brightness and needs only one frame decoded.
+                    decoder.seek(at, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                     if (decoder.failed) break
-                    val pts = decoder.next(at) { cancelled }
+                    val pts = decoder.next { cancelled }
                     if (decoder.failed) break
                     i++
                     if (pts < 0) continue
@@ -342,7 +343,7 @@ class Converter(
 
     companion object {
         const val OUTPUT_DIR = "Movies/HDRify"
-        private const val SAMPLES = 24
+        private const val SAMPLES = 12
         private const val TAG = "Converter"
 
         fun setColor(f: MediaFormat, peak: Int, maxCll: Int, maxFall: Int) {
