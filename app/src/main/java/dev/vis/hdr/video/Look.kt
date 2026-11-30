@@ -30,4 +30,4 @@ enum class Quality(val label: String, val bitsPerPixel: Float, val jpegQuality: 
     MAX("Max", 0.24f, 98),
 }
 
-val PeakOptions = listOf(600, 1000, 1600, 2000)
+val PeakOptions = listOf(1000, 1600, 2000, 4000)

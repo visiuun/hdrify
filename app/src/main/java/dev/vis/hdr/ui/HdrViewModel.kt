@@ -101,6 +101,7 @@ class HdrViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Screen brightness above SDR white the preview may use (set by the UI from the display). */
     private val headroom = MutableStateFlow(1f)
+    val screenHeadroom = headroom.asStateFlow()
     fun setHeadroom(h: Float) { headroom.value = h }
 
     init {
@@ -186,6 +187,13 @@ class HdrViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Moves the preview to [fraction] of the video. */
+    /** Shows the still frame at [us] (after the live player pauses). */
+    fun seekTo(us: Long) {
+        val s = _selected.value ?: return
+        if (s.info.durationUs <= 0) return
+        seek(us.toFloat() / s.info.durationUs)
+    }
+
     fun seek(fraction: Float) {
         val s = _selected.value ?: return
         val us = (s.info.durationUs * fraction.coerceIn(0f, 1f)).toLong()
@@ -201,10 +209,19 @@ class HdrViewModel(app: Application) : AndroidViewModel(app) {
             val w = s.info.displayWidth
             val h = s.info.displayHeight
             val scale = minOf(1f, PREVIEW_MAX / max(w, h).toFloat())
-            runCatching {
-                r.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, (w * scale).roundToInt(), (h * scale).roundToInt())
-            }.getOrNull()
-        }
+            val tw = max(2, (w * scale).roundToInt())
+            val th = max(2, (h * scale).roundToInt())
+            // Some phones' frame grabbers fail on 10-bit / HDR video; fall back step by step, finally to
+            // decoding the frame ourselves on the GPU.
+            runCatching { r.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, tw, th) }.getOrNull()
+                ?: runCatching { r.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, tw, th) }.getOrNull()
+                ?: runCatching {
+                    val p = MediaMetadataRetriever.BitmapParams().apply { preferredConfig = Bitmap.Config.ARGB_8888 }
+                    r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, p)?.let { Bitmap.createScaledBitmap(it, tw, th, true) }
+                }.getOrNull()
+                ?: dev.vis.hdr.gpu.FrameGrabber.grab(getApplication(), s.info, us, PREVIEW_MAX.toInt())
+                ?: dev.vis.hdr.gpu.FrameGrabber.grabCpu(getApplication(), s.info, us, PREVIEW_MAX.toInt())
+        }?.let { if (it.config == Bitmap.Config.ARGB_8888) it else it.copy(Bitmap.Config.ARGB_8888, false) }
         if (bmp == null) {
             _preview.update { it.copy(error = "Couldn't read a frame for the preview") }
             return

@@ -128,6 +128,53 @@ class GpuPipelineTest {
         assertTrue(gm.displayRatioForFullHdr > 2f)
     }
 
+    private fun asset(name: String): dev.vis.hdr.video.VideoInfo {
+        val f = java.io.File(ctx.cacheDir, name)
+        testCtx.assets.open(name).use { i -> f.outputStream().use { i.copyTo(it) } }
+        return dev.vis.hdr.video.VideoProbe.probe(ctx, android.net.Uri.fromFile(f))
+    }
+
+    /** The preview fallbacks for videos the system frame grabber can't read (an HDR-tagged HEVC clip). */
+    @Test
+    fun frameGrabbersReadHdrClip() {
+        val info = asset("hdr_clip.mp4")
+        assertTrue("clip should probe as HDR", info.isHdr)
+        val gpu = dev.vis.hdr.gpu.FrameGrabber.grab(ctx, info, 500_000, 1280)
+        val cpu = dev.vis.hdr.gpu.FrameGrabber.grabCpu(ctx, info, 500_000, 1280)
+        Log.i(TAG, "GPU grab ${gpu?.width}x${gpu?.height}, CPU grab ${cpu?.width}x${cpu?.height}")
+        assertTrue("GPU grab failed", gpu != null && gpu.width == 640)
+        assertTrue("CPU grab failed", cpu != null && cpu.width == 640)
+        // Not a black frame
+        val c = cpu!!.getPixel(320, 300)
+        assertTrue("CPU frame is black", ((c shr 16) and 0xFF) + ((c shr 8) and 0xFF) + (c and 0xFF) > 60)
+    }
+
+    /** Live playback through the AI onto a surface (an ImageReader stands in for the SurfaceView). */
+    @Test
+    fun livePlayerRendersFrames() {
+        val info = asset("clip.mp4")
+        val reader = android.media.ImageReader.newInstance(640, 360, android.graphics.PixelFormat.RGBA_8888, 3)
+        val frames = java.util.concurrent.atomic.AtomicInteger()
+        val handlerThread = android.os.HandlerThread("reader").apply { start() }
+        reader.setOnImageAvailableListener({ r -> r.acquireLatestImage()?.close(); frames.incrementAndGet() }, android.os.Handler(handlerThread.looper))
+        val player = dev.vis.hdr.gpu.VideoPlayer(ctx, info)
+        player.look = dev.vis.hdr.video.Preset.VIVID.look(1600)
+        val ended = java.util.concurrent.CountDownLatch(1)
+        var error: String? = null
+        var lastMeta: dev.vis.hdr.video.Hdr10PlusFrame? = null
+        player.start(
+            reader.surface, 640, 360, 0, dev.vis.hdr.gpu.VideoPlayer.Style(40f, 0, false),
+            onFrame = { _, m -> lastMeta = m }, onEnd = { ended.countDown() }, onError = { error = it; ended.countDown() },
+        )
+        ended.await(60, java.util.concurrent.TimeUnit.SECONDS)
+        player.stop()
+        reader.close()
+        handlerThread.quitSafely()
+        Log.i(TAG, "player showed ${frames.get()} frames, error=$error, peak ${lastMeta?.peakNits}")
+        assertEquals(null, error)
+        assertTrue("too few frames: ${frames.get()}", frames.get() >= 100)
+    }
+
     @Test
     fun reportEncoders() {
         MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder }.forEach { info ->

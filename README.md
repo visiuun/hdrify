@@ -24,7 +24,7 @@ SDR videos become HDR10+, photos become Ultra HDR. No uploads, no account, no ad
 
 1. **Install** the APK from the [latest release](https://github.com/visiuun/hdrify/releases/latest).
 2. Tap **Choose a video or photo** (or share one to HDRify from your gallery).
-3. **Drag the handle** on the preview to compare the original (SDR) with the HDR result, and move the slider below it to preview other moments of a video.
+3. **Drag the handle** on the preview to compare the original (SDR) with the HDR result. For videos, tap **▶** to play it through the AI live, or move the slider to another moment.
 4. Pick a **look**: *Natural*, *Vivid* (the default), *Punchy* or *Custom*, and a **peak brightness**.
 5. Tap **Convert to HDR10+** (videos) or **Make Ultra HDR photo**. You can leave the app; a notification shows the progress.
 
@@ -64,12 +64,13 @@ The preview images in these screenshots are tone-mapped for an SDR screen. On an
 ## What it does
 
 - **AI inverse tone mapping**: every frame goes through [HDRTVNet++](https://github.com/xiaom233/HDRTVNet-plus)'s AGCM network, which was trained on over a thousand real SDR/HDR10 pairs. A small network looks at the whole scene and steers a per-pixel network that expands the frame to HDR10 (BT.2020, PQ). The scene reading is smoothed between frames and resets on cuts, so there's no flicker
-- **Bright and colourful**: on top of the AI, the look lifts brightness, makes highlights glow and boosts muted colours (in ICtCp, so hues don't shift and already-vivid colours aren't pushed into clipping). Everything rolls smoothly into the chosen peak (600 to 2000 nits) instead of clipping
+- **Bright and colourful**: on top of the AI, the look lifts brightness, makes highlights glow and boosts muted colours (in ICtCp, so hues don't shift and already-vivid colours aren't pushed into clipping). Everything rolls smoothly into the chosen peak (1000 to 4000 nits, 1600 by default) instead of clipping
 - **All on the GPU**: the neural network, the colour grade and the HDR10+ measurements run as OpenGL ES 3.1 shaders. The condition network runs as compute shaders, the 4,600-multiply-add-per-pixel network as a fragment shader.
-- **Real HDR10+**: 10-bit HEVC (Main 10, BT.2020, PQ) with **SMPTE ST 2094-40 dynamic metadata on every frame**, measured from the frame itself (brightest R/G/B, average, and the 1-99% brightness distribution), plus HDR10 static metadata (mastering display, MaxCLL) on every keyframe. Players and TVs that don't know HDR10+ still play it as HDR10
+- **Real HDR10+**: 10-bit HEVC (Main 10, BT.2020, PQ) with **SMPTE ST 2094-40 dynamic metadata on every frame**, measured from the frame itself (brightest R/G/B, average, and the 1-99% brightness distribution), plus HDR10 static metadata on every keyframe: the mastering display and the **real MaxCLL and MaxFALL**, measured by running the AI over frames from across the whole video before encoding. Phones and TVs use these to decide how hard to drive the screen, so the video plays as bright as it was made. Players and TVs that don't know HDR10+ still play it as HDR10
 - **Ultra HDR photos**: the original photo stays as the SDR image, and the AI result is stored as a full-colour gain map (ISO 21496-1). On normal screens and in old apps it looks exactly like before; on HDR screens it lights up
 - **Audio is copied untouched**, and the video keeps its rotation and frame timing
-- **Live before/after preview** in real HDR on screens that support it
+- **Live before/after player**: play the video through the AI in real time, with the split you can drag, in real HDR on screens that support it
+- **Works with phone HDR videos too** for previewing: frames are read even where Android's own frame grabber fails on 10-bit HDR, and tone-mapped correctly
 - **A queue**: add more videos while one is converting
 - **Automatic updates** straight from this repository's releases
 - **Make it yours**: Material 3 Expressive design with Google Sans Flex, light, dark and **OLED black**, and your **wallpaper colours** (Material You) or one of seven accents

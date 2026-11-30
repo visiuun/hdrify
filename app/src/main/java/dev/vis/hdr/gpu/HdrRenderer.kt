@@ -40,6 +40,12 @@ class HdrRenderer(
 ) {
     val inputTexture: Int
 
+    /** The finished frame (PQ, 2:10:10:10). */
+    val outputTexture: Int get() = outTex
+
+    /** Forget the smoothed scene condition (after jumping in the video). */
+    fun resetTemporal() { fea = null }
+
     private val condW: Int
     private val condH: Int
     private val condTex: Int

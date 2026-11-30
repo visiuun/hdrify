@@ -106,6 +106,15 @@ class Converter(
             extractor.selectTrack(videoTrack)
             val inFormat = extractor.getTrackFormat(videoTrack)
 
+            // GPU first: measure the result on frames from across the video, so the HDR10 metadata states the
+            // real brightest pixel (MaxCLL) and brightest frame average (MaxFALL). Players and TVs use these to
+            // decide how hard to drive the screen; "unknown" makes some of them hold back.
+            egl = Egl(tenBit = !pipelineTest)
+            renderer = HdrRenderer(agcm, external = true, info.width, info.height, outW, outH, temporal = true)
+            val light = measure(renderer, info)
+            renderer.resetTemporal()
+            onProgress(ConvertProgress(0f, 0, 0f, null))
+
             // Encoder: HEVC Main10, BT.2020 / PQ / limited range, with HDR10 static info.
             val fps = info.frameRate
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, outW, outH).apply {
@@ -117,7 +126,7 @@ class Converter(
                 setFloat(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(MediaFormat.KEY_PRIORITY, 1) // not real time: as fast as possible, never drop
-                setColor(this, peak)
+                setColor(this, peak, light.first, light.second)
             }
             encoder = MediaCodec.createByCodecName(enc.name)
             try {
@@ -129,10 +138,8 @@ class Converter(
             encoder.start()
 
             // GPU: 10-bit window surface on the encoder input, tagged BT.2020 PQ.
-            egl = Egl(tenBit = !pipelineTest)
             val eglSurface = if (pipelineTest) egl.createWindowSurface(encoderSurface) else egl.createPqWindowSurface(encoderSurface)
             egl.makeCurrent(eglSurface)
-            renderer = HdrRenderer(agcm, external = true, info.width, info.height, outW, outH, temporal = true)
             val gpuName = egl.renderer
 
             val frameLock = Object()
@@ -147,9 +154,8 @@ class Converter(
                 setInteger(MediaFormat.KEY_PRIORITY, 1)
                 setInteger(MediaFormat.KEY_ALLOW_FRAME_DROP, 0)
             }
-            val decName = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).findDecoderForFormat(
-                MediaFormat(inFormat).apply { removeKey(MediaFormat.KEY_FRAME_RATE) },
-            ) ?: throw ConvertException("This phone can't decode ${info.codecLabel} video")
+            val decName = dev.vis.hdr.gpu.decoderCandidates(inFormat).firstOrNull()
+                ?: throw ConvertException("This phone can't decode ${info.codecLabel} video")
             decoder = MediaCodec.createByCodecName(decName)
             decoder.configure(decFormat, decoderSurface, null, 0)
             decoder.start()
@@ -161,7 +167,7 @@ class Converter(
 
             // Encoder output runs on its own thread so a full encoder never blocks the GPU loop.
             val metadata = ConcurrentHashMap<Long, Hdr10PlusFrame>()
-            val drain = EncoderDrain(encoder, muxer, metadata, audio, peak)
+            val drain = EncoderDrain(encoder, muxer, metadata, audio, peak, light.first, light.second)
             drainThread = Thread({
                 try { drain.run { cancelled || drainError != null } } catch (t: Throwable) { drainError = t }
             }, "hdr-encoder").apply { start() }
@@ -268,6 +274,39 @@ class Converter(
         }
     }
 
+    /**
+     * Runs the AI on up to [SAMPLES] frames spread over the video and returns (MaxCLL, MaxFALL) in nits:
+     * the brightest pixel and the brightest frame average (of max(R,G,B)), as CTA-861.3 defines them.
+     */
+    private fun measure(renderer: HdrRenderer, info: VideoInfo): Pair<Int, Int> {
+        val peak = request.look.peakNits
+        val decoder = try { dev.vis.hdr.gpu.FrameDecoder(context, request.input, renderer.inputTexture) } catch (e: Exception) {
+            Log.w(TAG, "Light-level pass skipped", e)
+            return peak to peak / 4
+        }
+        var maxCll = 0.0
+        var maxFall = 0.0
+        val m = FloatArray(16)
+        try {
+            val n = if (info.durationUs > 0) SAMPLES else 1
+            for (i in 0 until n) {
+                if (cancelled) throw CancelledException()
+                val at = info.durationUs * (2 * i + 1) / (2 * n)
+                decoder.seek(at)
+                if (decoder.next(at) { cancelled } < 0) continue
+                decoder.surfaceTexture.getTransformMatrix(m)
+                val f = Hdr10PlusFrame.from(renderer.render(m, request.look))
+                maxCll = max(maxCll, f.peakNits)
+                maxFall = max(maxFall, f.averageMaxRgb / 10.0)
+            }
+        } finally {
+            decoder.release()
+        }
+        if (maxCll <= 0) return peak to peak / 4
+        val cll = maxCll.roundToInt().coerceIn(1, peak)
+        return cll to maxFall.roundToInt().coerceIn(1, cll)
+    }
+
     private fun createOutput(name: String): Uri {
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, name)
@@ -285,13 +324,14 @@ class Converter(
 
     companion object {
         const val OUTPUT_DIR = "Movies/HDRify"
+        private const val SAMPLES = 24
         private const val TAG = "Converter"
 
-        fun setColor(f: MediaFormat, peak: Int) {
+        fun setColor(f: MediaFormat, peak: Int, maxCll: Int, maxFall: Int) {
             f.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
             f.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
             f.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-            f.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(HevcSei.staticInfoForMediaFormat(peak, 0)))
+            f.setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(HevcSei.staticInfoForMediaFormat(peak, maxCll, maxFall)))
         }
     }
 
@@ -302,6 +342,8 @@ class Converter(
         private val metadata: ConcurrentHashMap<Long, Hdr10PlusFrame>,
         private val audio: AudioCopier?,
         private val peak: Int,
+        private val maxCll: Int,
+        private val maxFall: Int,
     ) {
         var written = 0
         var audioTrack = -1
@@ -318,7 +360,7 @@ class Converter(
                     idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val f = encoder.outputFormat
                         // Make sure the MP4 'colr' box says BT.2020 PQ even if the encoder left it out.
-                        if (!f.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) setColor(f, peak)
+                        if (!f.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) setColor(f, peak, maxCll, maxFall)
                         videoTrack = muxer.addTrack(f)
                         audioTrack = audio?.addTrack(muxer) ?: -1
                         muxer.start()
@@ -339,7 +381,7 @@ class Converter(
                                 // Every keyframe carries HDR10 static info so players can start anywhere.
                                 val nals = NalInjector.split(au)
                                 val present = NalInjector.seiTypes(au, nals)
-                                if (137 !in present || 144 !in present) sei = HevcSei.staticInfo(peak, 0) + sei
+                                if (137 !in present || 144 !in present) sei = HevcSei.staticInfo(peak, maxCll, maxFall) + sei
                             }
                             val out = if (sei.isEmpty()) au else NalInjector.inject(au, au.size, sei)
                             audio?.writeUntil(muxer, audioTrack, info.presentationTimeUs)

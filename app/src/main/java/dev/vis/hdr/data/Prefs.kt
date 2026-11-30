@@ -31,7 +31,7 @@ data class Settings(
     val exposure: Float = Preset.VIVID.exposure,
     val highlights: Float = Preset.VIVID.highlights,
     val vibrance: Float = Preset.VIVID.vibrance,
-    val peakNits: Int = 1000,
+    val peakNits: Int = 1600,
     val quality: Quality = Quality.HIGH,
     val keepAudio: Boolean = true,
     /** Show the preview in real HDR on screens that can (brighter highlights than the rest of the UI). */
@@ -44,7 +44,15 @@ data class Settings(
 
 class Prefs(context: Context) {
     private val sp = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-    private val _settings = MutableStateFlow(load())
+    private val _settings = MutableStateFlow(migrate(load()))
+
+    /** 1.1: the default peak went from 1000 to 1600 nits; move people who never changed it. */
+    private fun migrate(s: Settings): Settings {
+        if (sp.getInt("version", 1) >= 2) return s
+        val out = if (s.peakNits == 1000) s.copy(peakNits = 1600) else s
+        sp.edit { putInt("version", 2); putInt("peak", out.peakNits) }
+        return out
+    }
     val settings: StateFlow<Settings> = _settings.asStateFlow()
 
     private inline fun <reified E : Enum<E>> enumOf(key: String, default: E): E =
@@ -59,7 +67,7 @@ class Prefs(context: Context) {
             exposure = sp.getFloat("exposure", d.exposure),
             highlights = sp.getFloat("highlights", d.highlights),
             vibrance = sp.getFloat("vibrance", d.vibrance),
-            peakNits = sp.getInt("peak", d.peakNits),
+            peakNits = sp.getInt("peak", d.peakNits).takeIf { it in dev.vis.hdr.video.PeakOptions } ?: d.peakNits,
             quality = enumOf("quality", d.quality),
             keepAudio = sp.getBoolean("audio", d.keepAudio),
             hdrPreview = sp.getBoolean("hdr_preview", d.hdrPreview),

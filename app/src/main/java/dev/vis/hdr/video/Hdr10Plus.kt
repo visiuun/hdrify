@@ -117,7 +117,7 @@ object HevcSei {
      * Mastering display colour volume (P3-D65 primaries, as HDR10 masters usually declare) plus content
      * light level. Coordinates in 0.00002 units, luminance in 0.0001 nits. HEVC orders the primaries G, B, R.
      */
-    fun staticInfo(peakNits: Int, maxFall: Int): ByteArray {
+    fun staticInfo(peakNits: Int, maxCll: Int, maxFall: Int): ByteArray {
         val md = Bits().run {
             for ((x, y) in listOf(0.265 to 0.690, 0.150 to 0.060, 0.680 to 0.320)) { put(16, (x * 50000).roundToInt()); put(16, (y * 50000).roundToInt()) }
             put(16, (0.3127 * 50000).roundToInt()); put(16, (0.3290 * 50000).roundToInt())
@@ -125,12 +125,12 @@ object HevcSei {
             put(32, MIN_MASTERING_LUMINANCE)
             bytes()
         }
-        val cll = Bits().run { put(16, peakNits); put(16, maxFall); bytes() }
+        val cll = Bits().run { put(16, maxCll); put(16, maxFall); bytes() }
         return nal(SEI_MASTERING_DISPLAY, md) + nal(SEI_CONTENT_LIGHT, cll)
     }
 
     /** The same mastering display / light level as CTA-861.3 type 1, for MediaFormat.KEY_HDR_STATIC_INFO. */
-    fun staticInfoForMediaFormat(peakNits: Int, maxFall: Int): ByteArray {
+    fun staticInfoForMediaFormat(peakNits: Int, maxCll: Int, maxFall: Int): ByteArray {
         val b = java.nio.ByteBuffer.allocate(25).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         b.put(0) // descriptor id
         for ((x, y) in listOf(0.680 to 0.320, 0.265 to 0.690, 0.150 to 0.060, 0.3127 to 0.3290)) {
@@ -138,7 +138,7 @@ object HevcSei {
         }
         b.putShort(peakNits.toShort())
         b.putShort((MIN_MASTERING_LUMINANCE).toShort())
-        b.putShort(peakNits.toShort())
+        b.putShort(maxCll.toShort())
         b.putShort(maxFall.toShort())
         return b.array()
     }

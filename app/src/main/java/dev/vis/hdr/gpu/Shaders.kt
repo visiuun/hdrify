@@ -226,6 +226,78 @@ void main() {
 }
 """
 
+    /**
+     * Live player view: original on the left of [uSplit], the AI result on the right, rounded corners.
+     * [uPqOut] = 1: the window is a BT.2020 PQ surface, so HDR goes out as real HDR and the SDR side is
+     * placed at 203 nits. Otherwise the HDR side is tone-mapped (extended Reinhard, white = uWhite) to sRGB.
+     * [uRotation] (quarter turns) turns the unrotated decoder frame upright.
+     */
+    const val display = """#version 310 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+uniform highp samplerExternalOES uSrc;
+uniform highp sampler2D uHdr;
+uniform mat4 uSrcMatrix;
+uniform float uSplit;
+uniform int uPqOut;
+uniform float uWhite;
+uniform int uRotation;
+uniform vec2 uSize;
+uniform float uRadius;
+uniform vec3 uBackground;
+in vec2 vUv;
+out vec4 outColor;
+$pqFunctions
+vec3 srgbToLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+vec3 linearToSrgb(vec3 c) { c = clamp(c, 0.0, 1.0); return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
+const mat3 BT709_TO_BT2020 = transpose(mat3(0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0114, 0.0164, 0.0880, 0.8956));
+const mat3 BT2020_TO_BT709 = transpose(mat3(1.6605, -0.5876, -0.0728, -0.1246, 1.1329, -0.0083, -0.0182, -0.1006, 1.1187));
+void main() {
+    // Rounded corners: paint the card background outside them (a SurfaceView can't be clipped by Compose).
+    vec2 px = vec2(vUv.x, 1.0 - vUv.y) * uSize;
+    vec2 q = abs(px - uSize * 0.5) - (uSize * 0.5 - uRadius);
+    float outside = length(max(q, 0.0)) - uRadius;
+    // Upright frame coordinates, then into the decoder's (unrotated) frame.
+    vec2 uv = vUv;
+    vec2 f = uv;
+    // Rotation metadata means "turn clockwise to display", so sample counter-clockwise.
+    if (uRotation == 1) f = vec2(1.0 - uv.y, uv.x);
+    else if (uRotation == 2) f = vec2(1.0 - uv.x, 1.0 - uv.y);
+    else if (uRotation == 3) f = vec2(uv.y, 1.0 - uv.x);
+    vec3 c;
+    if (uv.x < uSplit) {
+        vec3 sdr = clamp(texture(uSrc, (uSrcMatrix * vec4(f, 0.0, 1.0)).xy).rgb, 0.0, 1.0);
+        c = uPqOut == 1 ? nitsToPq(BT709_TO_BT2020 * srgbToLinear(sdr) * 203.0) : sdr;
+    } else {
+        vec3 pq = texture(uHdr, f).rgb;
+        if (uPqOut == 1) {
+            c = pq;
+        } else {
+            vec3 l = max(BT2020_TO_BT709 * (pqToNits(pq) / 203.0), 0.0);
+            float m = max(max(l.r, l.g), max(l.b, 1e-6));
+            l *= (1.0 + m / (uWhite * uWhite)) / (1.0 + m);
+            c = linearToSrgb(l);
+        }
+    }
+    // The split line
+    float line = 1.0 - smoothstep(0.0, 1.5, abs(px.x - uSplit * uSize.x) - 1.0);
+    vec3 white = uPqOut == 1 ? nitsToPq(vec3(203.0)) : vec3(1.0);
+    c = mix(c, white, line);
+    vec3 bg = uPqOut == 1 ? nitsToPq(BT709_TO_BT2020 * srgbToLinear(uBackground) * 203.0) : uBackground;
+    outColor = vec4(mix(c, bg, clamp(outside + 0.5, 0.0, 1.0)), 1.0);
+}
+"""
+
+    /** Copies a decoder frame (OES) as-is, for grabbing still frames. */
+    const val grab = """#version 310 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+uniform highp samplerExternalOES uTex;
+in vec2 vUv;
+out vec4 outColor;
+void main() { outColor = vec4(clamp(texture(uTex, vUv).rgb, 0.0, 1.0), 1.0); }
+"""
+
     /** Plain texture copy (the PQ result to the encoder's input surface). */
     const val copy = """#version 310 es
 precision highp float;

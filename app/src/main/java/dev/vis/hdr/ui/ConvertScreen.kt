@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -48,6 +49,7 @@ import androidx.compose.material.icons.rounded.HdrOn
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -78,6 +80,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -122,6 +125,8 @@ fun ConvertScreen(vm: HdrViewModel) {
     }
 
     val bottom = LocalBottomInset.current
+    // Where the live player is while it plays (null when paused), so the slider follows it.
+    var livePosition by remember(selected?.info?.uri) { androidx.compose.runtime.mutableStateOf<Long?>(null) }
     // A newly queued job appears at the top; bring it into view instead of leaving the list scrolled down.
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
     val jobCount = jobs.size
@@ -154,10 +159,17 @@ fun ConvertScreen(vm: HdrViewModel) {
             item { EmptyState(m, onChoose = ::choose) }
         } else {
             item {
-                PreviewCard(preview, settings.hdrPreview, s.info.isImage, m)
+                val headroom by vm.screenHeadroom.collectAsStateWithLifecycle()
+                PreviewCard(
+                    preview, settings.hdrPreview, s.info, settings.look, s.positionUs,
+                    hdrScreen = settings.hdrPreview && headroom > 1.5f,
+                    onPosition = { livePosition = it },
+                    onPaused = vm::seekTo,
+                    modifier = m,
+                )
             }
             if (!s.info.isImage) item {
-                SeekRow(s.positionUs.toFloat() / s.info.durationUs.coerceAtLeast(1), s.info.durationUs, m, onSeek = vm::seek)
+                SeekRow((livePosition ?: s.positionUs).toFloat() / s.info.durationUs.coerceAtLeast(1), s.info.durationUs, m, onSeek = vm::seek)
             }
             item {
                 FlowRow(m.padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -179,7 +191,7 @@ fun ConvertScreen(vm: HdrViewModel) {
                     enabled = problem == null && !s.info.isHdr,
                     shapes = ButtonDefaults.shapesFor(big),
                     contentPadding = ButtonDefaults.contentPaddingFor(big),
-                    modifier = m.height(big),
+                    modifier = m.heightIn(min = big),
                 ) {
                     Icon(Icons.Rounded.HdrOn, null, Modifier.size(ButtonDefaults.iconSizeFor(big)))
                     Spacer(Modifier.size(ButtonDefaults.iconSpacingFor(big)))
@@ -226,11 +238,11 @@ private fun EmptyState(modifier: Modifier, onChoose: () -> Unit) {
             onClick = onChoose,
             shapes = ButtonDefaults.shapesFor(big),
             contentPadding = ButtonDefaults.contentPaddingFor(big),
-            modifier = Modifier.fillMaxWidth().height(big),
+            modifier = Modifier.fillMaxWidth().heightIn(min = big),
         ) {
             Icon(Icons.Rounded.VideoFile, null, Modifier.size(ButtonDefaults.iconSizeFor(big)))
             Spacer(Modifier.size(ButtonDefaults.iconSpacingFor(big)))
-            Text("Choose a video or photo", style = ButtonDefaults.textStyleFor(big))
+            Text("Choose a video or photo", style = ButtonDefaults.textStyleFor(big), textAlign = TextAlign.Center)
         }
         Spacer(Modifier.height(28.dp))
         val features = listOf(
@@ -247,7 +259,7 @@ private fun EmptyState(modifier: Modifier, onChoose: () -> Unit) {
                     Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         ShapeBadge(icon, shapes[i], size = 44.dp)
                         Spacer(Modifier.width(14.dp))
-                        Column {
+                        Column(Modifier.weight(1f)) {
                             Text(title, style = MaterialTheme.typography.titleMedium)
                             Text(body, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -316,55 +328,128 @@ private fun ProblemCard(text: String, modifier: Modifier, image: Boolean) {
 
 /** SDR frame on the left of the handle, the GPU's HDR10+ result on the right. Drag to compare. */
 @Composable
-private fun PreviewCard(p: PreviewUi, hdr: Boolean, image: Boolean, modifier: Modifier) {
+private fun PreviewCard(
+    p: PreviewUi,
+    hdr: Boolean,
+    info: dev.vis.hdr.video.VideoInfo,
+    look: dev.vis.hdr.video.Look,
+    positionUs: Long,
+    hdrScreen: Boolean,
+    onPosition: (Long?) -> Unit,
+    onPaused: (Long) -> Unit,
+    modifier: Modifier,
+) {
+    val image = info.isImage
     val before = p.before
     val after = p.after
     var split by remember { mutableFloatStateOf(0.5f) }
-    val ratio = before?.let { it.width.toFloat() / it.height } ?: (16f / 9f)
+    val ratio = if (!image && info.displayHeight > 0) info.displayWidth.toFloat() / info.displayHeight
+    else before?.let { it.width.toFloat() / it.height } ?: (16f / 9f)
+    val context = LocalContext.current
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    // Live playback through the GPU pipeline (videos only).
+    val player = remember(info.uri) { if (image) null else dev.vis.hdr.gpu.VideoPlayer(context.applicationContext, info) }
+    var playing by remember(info.uri) { androidx.compose.runtime.mutableStateOf(false) }
+    var liveMeta by remember(info.uri) { androidx.compose.runtime.mutableStateOf<dev.vis.hdr.video.Hdr10PlusFrame?>(null) }
+    var liveError by remember(info.uri) { androidx.compose.runtime.mutableStateOf<String?>(null) }
+    androidx.compose.runtime.DisposableEffect(player) { onDispose { player?.stop() } }
+    androidx.compose.runtime.SideEffect { player?.look = look; player?.split = split }
+    val background = MaterialTheme.colorScheme.surfaceContainer.toArgb()
+    val radiusPx = with(density) { 28.dp.toPx() }
+    androidx.compose.runtime.LaunchedEffect(player, positionUs) { player?.resumeFrom(positionUs) }
     Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.surfaceContainer, modifier = modifier) {
         Column {
             BoxWithConstraints(
                 Modifier
                     .fillMaxWidth()
                     .aspectRatio(ratio.coerceIn(0.5f, 2.4f))
-                    .clip(RoundedCornerShape(28.dp))
-                    .background(Color.Black)
-                    .pointerInput(Unit) {
-                        detectDragGestures { change, _ -> split = (change.position.x / size.width).coerceIn(0f, 1f) }
-                    },
+                    // A SurfaceView punches through the window; a clip or background here would cover it.
+                    // While playing, the player's shader draws the rounded corners instead.
+                    .then(if (playing) Modifier else Modifier.clip(RoundedCornerShape(28.dp)).background(Color.Black)),
             ) {
                 val widthPx = constraints.maxWidth.toFloat()
-                if (before != null) {
-                    Image(before.asImageBitmap(), "Original", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                }
-                if (after != null) {
-                    Image(
-                        after.asImageBitmap(), "HDR preview",
-                        Modifier.fillMaxSize().drawWithContent { clipRect(left = size.width * split) { this@drawWithContent.drawContent() } },
-                        contentScale = ContentScale.Fit,
+                if (playing && player != null) {
+                    androidx.compose.ui.viewinterop.AndroidView(
+                        factory = { ctx ->
+                            android.view.SurfaceView(ctx).apply {
+                                val view = this
+                                holder.addCallback(object : android.view.SurfaceHolder.Callback {
+                                    override fun surfaceCreated(h: android.view.SurfaceHolder) {}
+                                    override fun surfaceChanged(h: android.view.SurfaceHolder, format: Int, w: Int, hh: Int) {
+                                        val from = player.positionUs
+                                        player.start(
+                                            h.surface, w, hh, from,
+                                            dev.vis.hdr.gpu.VideoPlayer.Style(radiusPx, background, hdrScreen),
+                                            onFrame = { pos, meta -> view.post { liveMeta = meta; onPosition(pos) } },
+                                            onEnd = { view.post { playing = false } },
+                                            onError = { msg -> view.post { liveError = msg; playing = false } },
+                                        )
+                                    }
+                                    override fun surfaceDestroyed(h: android.view.SurfaceHolder) {
+                                        val pos = player.stop()
+                                        view.post { onPosition(null); onPaused(pos) }
+                                    }
+                                })
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
                     )
-                    // Handle
-                    Box(Modifier.fillMaxHeight().width(3.dp).offset(x = with(androidx.compose.ui.platform.LocalDensity.current) { (widthPx * split).toDp() } - 1.5.dp).background(Color.White))
+                } else {
+                    if (before != null) {
+                        Image(before.asImageBitmap(), "Original", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                    }
+                    if (after != null) {
+                        Image(
+                            after.asImageBitmap(), "HDR preview",
+                            Modifier.fillMaxSize().drawWithContent { clipRect(left = size.width * split) { this@drawWithContent.drawContent() } },
+                            contentScale = ContentScale.Fit,
+                        )
+                        Box(Modifier.fillMaxHeight().width(3.dp).offset(x = with(density) { (widthPx * split).toDp() } - 1.5.dp).background(Color.White))
+                    }
+                }
+                // Drag anywhere to move the split (works while playing too).
+                Box(
+                    Modifier.fillMaxSize().pointerInput(Unit) {
+                        detectDragGestures { change, _ -> split = (change.position.x / size.width).coerceIn(0f, 1f) }
+                    },
+                )
+                if (after != null || playing) {
                     Surface(
                         shape = CircleShape, color = Color.White, contentColor = Color.Black,
                         modifier = Modifier.align(Alignment.CenterStart)
-                            .offset(x = with(androidx.compose.ui.platform.LocalDensity.current) { (widthPx * split).toDp() } - 18.dp)
+                            .offset(x = with(density) { (widthPx * split).toDp() } - 18.dp)
                             .size(36.dp),
                     ) { Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.SwapHoriz, "Drag to compare", Modifier.size(22.dp)) } }
                 }
                 Tag("SDR", Modifier.align(Alignment.TopStart).padding(12.dp), Color.Black.copy(alpha = 0.55f))
                 Tag(if (image) "Ultra HDR" else "HDR10+", Modifier.align(Alignment.TopEnd).padding(12.dp), null)
-                if (p.rendering || (after == null && p.error == null)) {
+                if (player != null) {
+                    androidx.compose.material3.FilledIconButton(
+                        onClick = { liveError = null; if (!playing) liveMeta = null; playing = !playing },
+                        shapes = androidx.compose.material3.IconButtonDefaults.shapes(),
+                        modifier = Modifier.align(Alignment.BottomStart).padding(12.dp).size(52.dp),
+                    ) {
+                        Icon(
+                            if (playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            if (playing) "Pause" else "Play",
+                            Modifier.size(28.dp),
+                        )
+                    }
+                }
+                if ((playing && liveMeta == null) || (!playing && (p.rendering || (after == null && p.error == null)))) {
                     LoadingIndicator(Modifier.align(Alignment.Center).size(56.dp))
                 }
             }
-            val meta = p.metadata
+            val meta = if (playing) liveMeta ?: p.metadata else p.metadata
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.Bolt, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(8.dp))
                 Text(
                     when {
-                        p.error != null -> p.error
+                        liveError != null -> "Playback stopped: $liveError"
+                        p.error != null && !playing -> p.error
+                        playing && meta != null -> "Live · peak ${meta.peakNits.roundToInt()} nits · average ${(meta.averageMaxRgb / 10.0).roundToInt()} nits"
+                        playing -> "Starting playback on the GPU…"
                         meta != null -> "Peak ${meta.peakNits.roundToInt()} nits · average ${(meta.averageMaxRgb / 10.0).roundToInt()} nits · GPU ${p.gpuMs} ms"
                         else -> "Running the AI on the GPU…"
                     },

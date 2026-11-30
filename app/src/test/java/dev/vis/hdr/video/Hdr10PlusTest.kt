@@ -98,7 +98,7 @@ class Hdr10PlusTest {
         val nals = NalInjector.split(bytes)
         // Rebuild: split into access units at each first slice segment (first_slice_segment_in_pic_flag).
         val out = java.io.ByteArrayOutputStream()
-        val sei = HevcSei.staticInfo(1000, 400) + HevcSei.hdr10Plus(frame())
+        val sei = HevcSei.staticInfo(1000, 1000, 400) + HevcSei.hdr10Plus(frame())
         for (n in nals) {
             val vclStart = n.type < 32 && (bytes[n.start + 2].toInt() and 0x80) != 0
             if (vclStart) out.write(sei)
