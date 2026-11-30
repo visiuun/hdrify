@@ -414,12 +414,15 @@ private fun PreviewCard(
                     },
                 )
                 if (after != null || playing) {
-                    Surface(
-                        shape = CircleShape, color = Color.White, contentColor = Color.Black,
-                        modifier = Modifier.align(Alignment.CenterStart)
+                    // A plain Box, not a Surface: Surface swallows touches, so drags starting on the handle were lost.
+                    Box(
+                        Modifier.align(Alignment.CenterStart)
                             .offset(x = with(density) { (widthPx * split).toDp() } - 18.dp)
-                            .size(36.dp),
-                    ) { Box(contentAlignment = Alignment.Center) { Icon(Icons.Rounded.SwapHoriz, "Drag to compare", Modifier.size(22.dp)) } }
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(Color.White),
+                        contentAlignment = Alignment.Center,
+                    ) { Icon(Icons.Rounded.SwapHoriz, "Drag to compare", Modifier.size(22.dp), tint = Color.Black) }
                 }
                 Tag("SDR", Modifier.align(Alignment.TopStart).padding(12.dp), Color.Black.copy(alpha = 0.55f))
                 Tag(if (image) "Ultra HDR" else "HDR10+", Modifier.align(Alignment.TopEnd).padding(12.dp), null)
