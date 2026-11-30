@@ -280,29 +280,47 @@ class Converter(
      */
     private fun measure(renderer: HdrRenderer, info: VideoInfo): Pair<Int, Int> {
         val peak = request.look.peakNits
-        val decoder = try { dev.vis.hdr.gpu.FrameDecoder(context, request.input, renderer.inputTexture) } catch (e: Exception) {
-            Log.w(TAG, "Light-level pass skipped", e)
-            return peak to peak / 4
-        }
+        val fallback = peak to peak / 4
         var maxCll = 0.0
         var maxFall = 0.0
         val m = FloatArray(16)
-        try {
-            val n = if (info.durationUs > 0) SAMPLES else 1
-            for (i in 0 until n) {
-                if (cancelled) throw CancelledException()
-                val at = info.durationUs * (2 * i + 1) / (2 * n)
-                decoder.seek(at)
-                if (decoder.next(at) { cancelled } < 0) continue
-                decoder.surfaceTexture.getTransformMatrix(m)
-                val f = Hdr10PlusFrame.from(renderer.render(m, request.look))
-                maxCll = max(maxCll, f.peakNits)
-                maxFall = max(maxFall, f.averageMaxRgb / 10.0)
+        val n = if (info.durationUs > 0) SAMPLES else 1
+        var i = 0
+        // Optional: a decoder that errors or gets reclaimed by the system just moves us to the next one, and if
+        // none works the conversion goes ahead with conservative values rather than failing.
+        val candidates = runCatching { dev.vis.hdr.gpu.candidatesFor(context, request.input) }.getOrDefault(emptyList())
+        for (name in candidates) {
+            if (i >= n) break
+            val decoder = try {
+                dev.vis.hdr.gpu.FrameDecoder(context, request.input, renderer.inputTexture, name)
+            } catch (e: Exception) {
+                Log.w(TAG, "Light-level pass: $name unavailable", e)
+                continue
             }
-        } finally {
-            decoder.release()
+            try {
+                while (i < n) {
+                    if (cancelled) throw CancelledException()
+                    val at = info.durationUs * (2 * i + 1) / (2 * n)
+                    decoder.seek(at)
+                    if (decoder.failed) break
+                    val pts = decoder.next(at) { cancelled }
+                    if (decoder.failed) break
+                    i++
+                    if (pts < 0) continue
+                    decoder.surfaceTexture.getTransformMatrix(m)
+                    val f = Hdr10PlusFrame.from(renderer.render(m, request.look))
+                    maxCll = max(maxCll, f.peakNits)
+                    maxFall = max(maxFall, f.averageMaxRgb / 10.0)
+                }
+            } catch (e: CancelledException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Light-level pass: $name failed", e)
+            } finally {
+                decoder.release()
+            }
         }
-        if (maxCll <= 0) return peak to peak / 4
+        if (maxCll <= 0) return fallback
         val cll = maxCll.roundToInt().coerceIn(1, peak)
         return cll to maxFall.roundToInt().coerceIn(1, cll)
     }

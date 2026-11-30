@@ -80,7 +80,13 @@ internal class FrameDecoder(context: Context, uri: Uri, texture: Int, decoderNam
 
     fun seek(us: Long) {
         extractor.seekTo(us, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-        codec.flush()
+        try {
+            codec.flush()
+        } catch (e: IllegalStateException) {
+            // The codec died or the system reclaimed it; the caller moves on to another decoder.
+            Log.w("FrameDecoder", "$name can't seek", e)
+            failed = true
+        }
         inputDone = false
         ended = false
     }
