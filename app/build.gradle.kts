@@ -22,8 +22,8 @@ android {
         // HDR encoding from the GPU (10-bit EGL surfaces tagged BT.2020 PQ) needs Android 13.
         minSdk = 33
         targetSdk = 36
-        versionCode = 5
-        versionName = "1.2.0"
+        versionCode = 6
+        versionName = "1.2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

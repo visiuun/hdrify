@@ -172,8 +172,27 @@ vec3 nitsToPq(vec3 n) {
      * vibrance in ICtCp (hue-preserving, lifts muted colours most) -> smooth roll-off of maxRGB
      * into the target peak, so nothing clips hard.
      */
-    /** The folded network and the grade, shared by the LUT builder (and nothing per pixel any more). */
-    private const val network = """
+    /**
+     * The per-pixel MLP written out as straight-line code: no local arrays and no loops. Mobile shader
+     * compilers (Adreno especially) spill dynamically indexed local arrays to slow scratch memory, which made the
+     * network 100x slower and could hit the GPU's watchdog. Only constant indices into the weight blocks remain.
+     */
+    private val mlp: String = buildString {
+        append("// SDR colour -> HDR10 (PQ) code values: the AGCM per-pixel network, then the look.\n")
+        append("vec3 hdrify(vec3 rgb) {\n")
+        append("    vec4 x = vec4(clamp(rgb, 0.0, 1.0), 1.0);\n")
+        for (j in 0 until 16) append("    vec4 h$j = max(W1[$j] * x, 0.0);\n")
+        append("    vec4 o = B3;\n")
+        for (i in 0 until 16) {
+            append("    o += W3[$i] * max(B2[$i]")
+            for (j in 0 until 16) append(" + W2[${i * 16 + j}] * h$j")
+            append(", 0.0);\n")
+        }
+        append("    return grade(clamp(o.rgb, 0.0, 1.0));\n")
+        append("}\n")
+    }
+
+    private val network = """
 layout(std140) uniform Hidden { mat4 W2[256]; };
 layout(std140) uniform Net { mat4 W1[16]; vec4 B2[16]; mat4 W3[16]; vec4 B3; };
 uniform float uGain;
@@ -209,19 +228,7 @@ vec3 grade(vec3 pq) {
     return nitsToPq(L);
 }
 
-// SDR colour -> HDR10 (PQ) code values: the AGCM per-pixel network, then the look.
-vec3 hdrify(vec3 rgb) {
-    vec4 x = vec4(clamp(rgb, 0.0, 1.0), 1.0);
-    vec4 h1[16];
-    for (int i = 0; i < 16; i++) h1[i] = max(W1[i] * x, 0.0);
-    vec4 o = B3;
-    for (int i = 0; i < 16; i++) {
-        vec4 a = B2[i];
-        for (int j = 0; j < 16; j++) a += W2[i * 16 + j] * h1[j];
-        o += W3[i] * max(a, 0.0);
-    }
-    return grade(clamp(o.rgb, 0.0, 1.0));
-}
+$mlp
 """
 
     const val LUT_SIZE = 97
@@ -232,7 +239,7 @@ vec3 hdrify(vec3 rgb) {
      * so it is evaluated once per entry of a 65x65x65 colour cube instead of once per pixel: ~275k evaluations
      * instead of 8.3 million at 4K. Rebuilt whenever the scene condition or the look changes.
      */
-    const val lut = """#version 310 es
+    val lut = """#version 310 es
 precision highp float;
 precision highp image3D;
 layout(local_size_x = $LUT_LOCAL, local_size_y = $LUT_LOCAL, local_size_z = $LUT_LOCAL) in;

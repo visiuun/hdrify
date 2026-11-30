@@ -71,7 +71,18 @@ object PreviewEngine {
         val packed = r.readPq()
         val gpuMs = (System.nanoTime() - t0) / 1_000_000
         val meta = Hdr10PlusFrame.from(stats)
+        // An all-black result from a picture that isn't black means the GPU job failed (e.g. a driver timeout).
+        if (meta.maxScl.max() == 0 && !isBlack(src)) {
+            renderer?.release(); renderer = null
+            throw GpuException("The GPU didn't return a picture (took $gpuMs ms). Try again, or restart the app.")
+        }
         PreviewResult(toDisplay(packed, frame.width, frame.height, headroom, meta.peakNits), meta, gpuMs)
+    }
+
+    private fun isBlack(b: Bitmap): Boolean {
+        val px = IntArray(64)
+        for (i in 0 until 64) px[i] = b.getPixel((i % 8) * (b.width - 1) / 7, (i / 8) * (b.height - 1) / 7)
+        return px.all { (it and 0xFFFFFF) == 0 }
     }
 
     /** PQ BT.2020 codes -> linear BT.709 relative to SDR white, as a half-float bitmap. */
